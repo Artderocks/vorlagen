@@ -32,33 +32,46 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id), tor = $('tor');
-  // Schlüssel (nicht das Passwort) auf diesem Gerät merken
+  // Schlüssel (nicht das Passwort) auf diesem Gerät merken, an zwei Orten.
+  // Als einfache Bytes: Fertige CryptoKey-Objekte überstehen auf dem iPhone das Schließen der App nicht sicher.
   const db = tun => new Promise((ja, nein) => {
     const o = indexedDB.open('vorlagen', 1);
     o.onupgradeneeded = () => o.result.createObjectStore('s');
     o.onerror = () => nein(o.error);
     o.onsuccess = () => { const t = o.result.transaction('s', 'readwrite'), r = tun(t.objectStore('s')); t.oncomplete = () => { o.result.close(); ja(r && r.result); }; t.onerror = () => nein(t.error); };
   });
+  const LS = 'hv-schluessel';
+  const merken = async roh => {
+    try { localStorage.setItem(LS, btoa(String.fromCharCode(...roh))); } catch (e) {}
+    try { await db(s => s.put(roh, 'k')); } catch (e) {}
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+  };
+  const erinnern = async () => {
+    try { const t = localStorage.getItem(LS); if (t) return Uint8Array.from(atob(t), c => c.charCodeAt(0)); } catch (e) {}
+    try { const k = await db(s => s.get('k')); if (k instanceof Uint8Array && k.length === 32) return k; } catch (e) {}
+    return null;
+  };
   const holen = async () => { const r = await fetch('daten.bin'); if (!r.ok) throw new Error('netz'); return new Uint8Array(await r.arrayBuffer()); };
   // Aufbau der Datei: 16 Byte Salz, 4 Byte Runden, 12 Byte Startwert, dann AES-256-GCM
   const ableiten = async (pw, d) => {
-    const roh = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw.normalize('NFC')), 'PBKDF2', false, ['deriveKey']);
-    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: d.slice(0, 16), iterations: new DataView(d.buffer).getUint32(16) }, roh, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+    const roh = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw.normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
+    return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: d.slice(0, 16), iterations: new DataView(d.buffer).getUint32(16) }, roh, 256));
   };
-  const oeffnen = async (key, d) => JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: d.slice(20, 32) }, key, d.slice(32))));
+  const oeffnen = async (roh, d) => { const key = await crypto.subtle.importKey('raw', roh, 'AES-GCM', false, ['decrypt']); return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: d.slice(20, 32) }, key, d.slice(32)))); };
   const starten = p => {
     const s = document.createElement('style'); s.textContent = p.css;
     document.querySelector('style').remove(); document.head.append(s);
     const j = document.createElement('script'); j.textContent = p.js; document.head.append(j);
   };
-  window.vorlagenSperren = async () => { try { await db(s => s.clear()); } catch (e) {} location.hash = ''; location.reload(); };
+  window.vorlagenSperren = async () => { try { localStorage.removeItem(LS); } catch (e) {} try { await db(s => s.clear()); } catch (e) {} location.hash = ''; location.reload(); };
 
   tor.onsubmit = async e => {
     e.preventDefault(); $('auf').disabled = true; $('auf').textContent = 'Wird geöffnet …'; $('meldung').textContent = '';
     try {
       const d = await holen(), key = await ableiten($('pw').value.trim(), d);
       let p; try { p = await oeffnen(key, d); } catch (x) { throw new Error('falsch'); }
-      try { await db(s => s.put(key, 'k')); } catch (x) { /* dann beim nächsten Mal wieder eingeben */ }
+      await merken(key);
+      if (!await erinnern()) alert('Dieses Gerät lässt das Merken nicht zu. Vielleicht ist Safari im Modus „Privat“.');
       $('pw').value = ''; starten(p);
     } catch (x) {
       $('meldung').textContent = x.message === 'falsch' ? 'Das Passwort stimmt nicht.' : 'Die Vorlagen ließen sich nicht laden. Prüf die Internetverbindung.';
@@ -66,7 +79,12 @@
     }
   };
   (async () => {
-    try { const key = await db(s => s.get('k')); if (key) { starten(await oeffnen(key, await holen())); return; } } catch (e) { /* neues Passwort oder kein Speicher */ }
+    const key = await erinnern();
+    if (key) {
+      let d = null; try { d = await holen(); } catch (e) { try { d = await holen(); } catch (e2) {} }
+      if (d) { let p = null; try { p = await oeffnen(key, d); } catch (e) { /* neues Passwort */ } if (p) { starten(p); return; } }
+      else $('meldung').textContent = 'Die Vorlagen ließen sich nicht laden. Schließ die App und öffne sie noch einmal, das Passwort ist gemerkt.';
+    }
     tor.hidden = false;
   })();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
